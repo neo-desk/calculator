@@ -343,6 +343,13 @@ mod tests {
     use super::*;
     use neo::Modifiers;
 
+    /// NeoToolbox's Restart button runs this. Nothing holds it: NeoCal has
+    /// no work under way, and its history lasts only while it runs.
+    #[test]
+    fn can_be_restarted_from_neo_toolbox() {
+        assert!(commands().commands().any(|c| c.name == "calculator.updates.restart"));
+    }
+
     #[test]
     fn typing_and_enter_keep_a_result() {
         let mut h = harness(NeoCal::new());
