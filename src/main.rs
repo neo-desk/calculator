@@ -21,6 +21,14 @@ use neo_desktop::{Desktop, DesktopMsg};
 use serde_json::json;
 
 const HISTORY_LIMIT: usize = 50;
+/// The window's size before it has said what it is.
+const START: Size = Size::new(760.0, 560.0);
+/// Narrower than this, the history is left out: in a small tile, say.
+const HISTORY_BELOW: f32 = 600.0;
+/// Below this, in width or height, the keys are closer together.
+const SMALL: Size = Size::new(440.0, 460.0);
+/// Shorter than this, Basic and Scientific are not offered: there is room only for the keys.
+const MODES_BELOW: f32 = 380.0;
 
 #[derive(Clone, Debug)]
 enum Msg {
@@ -129,11 +137,13 @@ struct NeoCal {
     desktop: Desktop,
     calc: Calc,
     scientific: bool,
+    /// How big the window is, until it says.
+    size: Size,
 }
 
 impl NeoCal {
     fn new() -> Self {
-        Self { desktop: Desktop::load(), calc: Calc::default(), scientific: false }
+        Self { desktop: Desktop::load(), calc: Calc::default(), scientific: false, size: START }
     }
 }
 
@@ -159,10 +169,16 @@ impl Reactive for NeoCal {
         let results = results.filter_map(|(e, v)| v.ok().map(|v| (e, v)));
         shared.emit(&results, "result", |(expression, value)| json!({ "expression": expression, "value": value }));
 
-        let content = calc.zip(&scientific, |c, s| row().spacing(12.0).width(Length::Fill).height(Length::Fill).padding([0.0, 12.0, 12.0, 12.0]).push(c.main(s)).push(c.history_panel()).into());
+        let room = io.geometry.map(|g| Room::of(g.frame.size())).hold(Room::of(self.size));
+
+        let content = calc.zip(&scientific, |c, s| (c, s)).zip(&room, |(c, s), room| {
+            let edge = if room.small { 8.0 } else { 12.0 };
+            let r = row().spacing(12.0).width(Length::Fill).height(Length::Fill).padding([0.0, edge, edge, edge]).push(c.main(s, room));
+            if room.history { r.push(c.history_panel()).into() } else { r.into() }
+        });
         let mut out = Outputs::new(shared.with_settings(&content, "NeoCal Settings", Msg::Desktop));
         out.title = Behavior::constant("NeoCal".into());
-        out.window = WindowSettings { size: Size::new(760.0, 560.0), min_size: Some(Size::new(380.0, 480.0)), app_id: Some("org.neo.Calculator".into()), ..Default::default() };
+        out.window = WindowSettings { size: START, min_size: Some(Size::new(220.0, 280.0)), app_id: Some("org.neo.Calculator".into()), ..Default::default() };
         out.on_key = shared.on_key(|k: &KeyEvent| match &k.key {
             Key::Enter => Some(Msg::Equals),
             Key::Escape => Some(Msg::Clear),
@@ -174,8 +190,24 @@ impl Reactive for NeoCal {
     }
 }
 
+/// What a window has room for: a small tile beside others shows less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Room {
+    history: bool,
+    /// The choice of Basic or Scientific.
+    modes: bool,
+    /// Small enough that everything stands closer together.
+    small: bool,
+}
+
+impl Room {
+    fn of(size: Size) -> Self {
+        Room { history: size.w >= HISTORY_BELOW, modes: size.h >= MODES_BELOW, small: size.w < SMALL.w || size.h < SMALL.h }
+    }
+}
+
 impl Calc {
-    fn main(&self, scientific: bool) -> Element<Msg> {
+    fn main(&self, scientific: bool, room: Room) -> Element<Msg> {
         let (result, tone) = match (self.preview(), &self.error) {
             (_, Some(e)) => (e.clone(), Tone::Bad),
             (None, _) => ("0".to_string(), Tone::Faint),
@@ -190,7 +222,7 @@ impl Calc {
                 .push(text(result).mono().role(TextRole::Heading).tone(tone).align(Align::End).width(Length::Fill).no_wrap()),
         )
         .surface(Surface::Well)
-        .padding(14.0)
+        .padding(if room.small { 10.0 } else { 14.0 })
         .width(Length::Fill);
 
         let basic: [[&'static str; 4]; 5] = [["C", "( )", "%", "÷"], ["7", "8", "9", "×"], ["4", "5", "6", "−"], ["1", "2", "3", "+"], ["0", ".", "⌫", "="]];
@@ -216,22 +248,26 @@ impl Calc {
             }
             b.into()
         };
-        let mut pad = row().spacing(10.0).width(Length::Fill).height(Length::Fill);
+        let gap = if room.small { 6.0 } else { 10.0 };
+        let mut pad = row().spacing(gap).width(Length::Fill).height(Length::Fill);
         if scientific {
-            let mut col = column().spacing(10.0).width(Length::Portion(3)).height(Length::Fill);
+            let mut col = column().spacing(gap).width(Length::Portion(3)).height(Length::Fill);
             for r in sci {
-                col = col.push(r.iter().fold(row().spacing(10.0).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
+                col = col.push(r.iter().fold(row().spacing(gap).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
             }
             pad = pad.push(col);
         }
-        let mut col = column().spacing(10.0).width(Length::Portion(4)).height(Length::Fill);
+        let mut col = column().spacing(gap).width(Length::Portion(4)).height(Length::Fill);
         for r in basic {
-            col = col.push(r.iter().fold(row().spacing(10.0).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
+            col = col.push(r.iter().fold(row().spacing(gap).width(Length::Fill).height(Length::Fill), |line, k| line.push(key(k))));
         }
         pad = pad.push(col);
 
-        let mode = row().width(Length::Fill).align(Align::Center).push(segmented(["Basic", "Scientific"], Some(scientific as usize), |i| Msg::Scientific(i == 1))).push(Space::fill_x());
-        container(column().spacing(14.0).width(Length::Fill).height(Length::Fill).push(mode).push(display).push(pad)).surface(Surface::Card).padding(16.0).width(Length::Fill).height(Length::Fill).into()
+        let mut page = column().spacing(if room.small { 8.0 } else { 14.0 }).width(Length::Fill).height(Length::Fill);
+        if room.modes {
+            page = page.push(row().width(Length::Fill).align(Align::Center).push(segmented(["Basic", "Scientific"], Some(scientific as usize), |i| Msg::Scientific(i == 1))).push(Space::fill_x()));
+        }
+        container(page.push(display).push(pad)).surface(Surface::Card).padding(if room.small { 10.0 } else { 16.0 }).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn history_panel(&self) -> Element<Msg> {
@@ -267,12 +303,15 @@ fn main() {
 }
 
 fn harness(app: NeoCal) -> neo::testing::ReactiveHarness<NeoCal> {
-    neo::testing::reactive(app, Size::new(760.0, 560.0)).expect("GPU")
+    let size = app.size;
+    neo::testing::reactive(app, size).expect("GPU")
 }
 
 fn snapshots(dir: std::path::PathBuf) {
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
-    for (name, scheme, sci) in [("calculator-light", neo_desktop::SchemePref::Light, false), ("calculator-dark", neo_desktop::SchemePref::Dark, true)] {
+    use neo_desktop::SchemePref::{Dark, Light};
+    // The last two as they are in small tiles beside other windows.
+    for (name, scheme, sci, size) in [("calculator-light", Light, false, START), ("calculator-dark", Dark, true, START), ("calculator-tile", Light, false, Size::new(300.0, 420.0)), ("calculator-tile-short", Dark, true, Size::new(460.0, 320.0))] {
         let mut desktop = Desktop::load();
         desktop.appearance.scheme = scheme;
         let mut calc = Calc::default();
@@ -280,7 +319,7 @@ fn snapshots(dir: std::path::PathBuf) {
             calc = calc.step(&Msg::Input(e.into())).step(&Msg::Equals);
         }
         calc.input = "ans × 100 + 12%".into();
-        let mut h = harness(NeoCal { desktop, calc, scientific: sci });
+        let mut h = harness(NeoCal { desktop, calc, scientific: sci, size });
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -293,7 +332,7 @@ fn snapshots(dir: std::path::PathBuf) {
     desktop.prefs.channel = Channel::Nightly;
     desktop.prefs.auto_update = false;
     desktop.update = Status::Available(Release { channel: Channel::Nightly, version: "0.1.0".into(), commit: "8e355241c0ffee".into(), date: "2026-12-16T03:12:00Z".into(), assets: vec![] });
-    let mut h = harness(NeoCal { desktop, calc: Calc::default(), scientific: false });
+    let mut h = harness(NeoCal { desktop, calc: Calc::default(), scientific: false, size: START });
     let path = dir.join("calculator-settings.png");
     h.save_png(&path, 1.0).expect("write png");
     println!("wrote {}", path.display());
@@ -343,5 +382,42 @@ mod tests {
         h.app_mut().send(Msg::Equals);
         let said: Vec<_> = rx.try_iter().collect();
         assert!(said.iter().any(|e| e.to_string().contains("\"value\":42")), "{said:?}");
+    }
+
+    /// Tells the app its window is `size`, as the window does, and draws it so.
+    fn resize(h: &mut neo::testing::ReactiveHarness<NeoCal>, size: Size) {
+        use armature::App as _;
+        let frame = neo::Rect::new(0.0, 0.0, size.w, size.h);
+        let _ = h.app().on_window_geometry(neo::WindowGeometry { frame, screen: frame, scale: 1.0 });
+        h.resize(size);
+        h.render(1.0);
+    }
+
+    #[test]
+    fn a_small_tile_keeps_the_keys_and_leaves_the_history_out() {
+        let mut h = harness(NeoCal::new());
+        h.render(1.0);
+        for size in [Size::new(260.0, 320.0), Size::new(220.0, 280.0), Size::new(460.0, 320.0)] {
+            resize(&mut h, size);
+            h.app_mut().send(Msg::Input("2+2".into()));
+            h.app_mut().send(Msg::ClearHistory);
+            h.render(1.0);
+            // The last key, at the bottom right, is =: no history stands there.
+            h.click(neo::Point::new(size.w - 30.0, size.h - 30.0));
+            assert_eq!(h.app().handle().calc.sample().history.first().map(|(_, v)| *v), Some(4.0), "{size:?}");
+        }
+        // Back in a big window the history is there: its latest is clicked.
+        resize(&mut h, START);
+        h.app_mut().send(Msg::Input("7".into()));
+        h.render(1.0);
+        h.click(neo::Point::new(START.w - 120.0, 120.0));
+        assert_eq!(h.app().handle().calc.sample().input, "2+2");
+    }
+
+    #[test]
+    fn what_there_is_room_for_goes_by_the_windows_size() {
+        assert_eq!(Room::of(START), Room { history: true, modes: true, small: false });
+        assert_eq!(Room::of(Size::new(300.0, 420.0)), Room { history: false, modes: true, small: true });
+        assert_eq!(Room::of(Size::new(700.0, 320.0)), Room { history: true, modes: false, small: true });
     }
 }
