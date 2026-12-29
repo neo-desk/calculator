@@ -15,7 +15,7 @@ mod expr;
 use neo::frp::Behavior;
 use neo::prelude::*;
 use neo::{Inputs, Key, KeyEvent, Outputs, Reactive, Size};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::reactive::Shared;
 use neo_desktop::{Desktop, DesktopMsg};
 use serde_json::json;
@@ -40,6 +40,11 @@ enum Msg {
     Recall(usize),
     ClearHistory,
     Scientific(bool),
+    /// `calculator.evaluate`: an expression worked out as the input would
+    /// be, without touching it, answered through the reply.
+    Evaluate(String, Reply),
+    /// `calculator.current`: the input, its value and the history.
+    Current(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(DesktopMsg),
 }
@@ -48,14 +53,26 @@ enum Msg {
 /// file, a hook, or `neo run calculator.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-calculator", "calculator")
-        .with("input", "TEXT", "Puts TEXT in the input, in place of what is there.", |a| Ok(Msg::Input(a.text(0)?)))
+        .with("input", "text: text", "Puts TEXT in the input, in place of what is there.", |a| Ok(Msg::Input(a.text(0)?)))
+        .effect(Effect::Change)
         .add("equals", "Works out the input and keeps it in the history.", || Msg::Equals)
+        .effect(Effect::Change)
         .add("clear", "Empties the input.", || Msg::Clear)
+        .effect(Effect::Change)
         .add("backspace", "Takes the last character off the input.", || Msg::Backspace)
-        .with("recall", "N", "Puts the Nth expression of the history (1 is the latest) back in the input.", |a| Ok(Msg::Recall((a.number(0)? as usize).saturating_sub(1))))
+        .effect(Effect::Change)
+        .with("recall", "n: integer", "Puts the Nth expression of the history (1 is the latest) back in the input.", |a| Ok(Msg::Recall((a.number(0)? as usize).saturating_sub(1))))
+        .effect(Effect::Change)
+        // The history is not kept anywhere else, so emptying it can't be undone.
         .add("history.clear", "Empties the history.", || Msg::ClearHistory)
-        .with("scientific", "true|false", "Shows or hides the scientific keys.", |a| Ok(Msg::Scientific(a.flag(0)?)))
-        .event("result", "expression, value", "An expression was worked out and kept in the history.")
+        .effect(Effect::Outward)
+        .with("scientific", "on: bool", "Shows or hides the scientific keys.", |a| Ok(Msg::Scientific(a.flag(0)?)))
+        .effect(Effect::Change)
+        .query("evaluate", "expression: text", "number", "Works out EXPRESSION as the input would be, with `ans` the last result, leaving the input and the history as they are.", |a, reply| Ok(Msg::Evaluate(a.text(0)?, reply)))
+        .effect(Effect::Read)
+        .query("current", "", "{input: text, value?: number, history: list {expression: text, value: number}}", "What is in the input, its value if it can be worked out, and the history, the latest first.", |_, reply| Ok(Msg::Current(reply)))
+        .effect(Effect::Read)
+        .event("result", "expression: text, value: number", "An expression was worked out and kept in the history.")
         .desktop(Msg::Desktop)
 }
 
@@ -126,7 +143,7 @@ impl Calc {
                 }
             }
             Msg::ClearHistory => c.history.clear(),
-            Msg::Scientific(_) | Msg::Desktop(_) => return c,
+            Msg::Scientific(_) | Msg::Evaluate(..) | Msg::Current(_) | Msg::Desktop(_) => return c,
         }
         c
     }
@@ -168,6 +185,25 @@ impl Reactive for NeoCal {
         let results = io.ui.filter(|m| matches!(m, Msg::Equals)).snapshot(&calc, |_, c| c.input.trim().to_owned()).snapshot(&calc, |e, c| (e, expr::eval(&c.input, c.ans)));
         let results = results.filter_map(|(e, v)| v.ok().map(|v| (e, v)));
         shared.emit(&results, "result", |(expression, value)| json!({ "expression": expression, "value": value }));
+
+        // Queries, answered with the calculation as it stands.
+        let evaluate = io.ui.filter_map(|m| if let Msg::Evaluate(e, r) = m { Some((e, r)) } else { None });
+        evaluate
+            .snapshot(&calc, |(e, r), c| (e, r, c.ans))
+            .listen(|(e, reply, ans)| match expr::eval(&e, ans) {
+                Ok(v) if v.is_finite() => reply.send(v),
+                Ok(_) => reply.fail(format!("“{e}” is infinite")),
+                Err(why) => reply.fail(format!("“{e}” can't be worked out: {why}")),
+            })
+            .forever();
+        let current = io.ui.filter_map(|m| if let Msg::Current(r) = m { Some(r) } else { None });
+        shared.answer(&current, &calc, |c| {
+            let history: Vec<_> = c.history.iter().map(|(e, v)| json!({ "expression": e, "value": v })).collect();
+            match c.preview() {
+                Some(Ok(v)) if v.is_finite() => json!({ "input": c.input, "value": v, "history": history }),
+                _ => json!({ "input": c.input, "history": history }),
+            }
+        });
 
         let room = io.geometry.map(|g| Room::of(g.frame.size())).hold(Room::of(self.size));
 
@@ -389,6 +425,63 @@ mod tests {
         h.app_mut().send(Msg::Equals);
         let said: Vec<_> = rx.try_iter().collect();
         assert!(said.iter().any(|e| e.to_string().contains("\"value\":42")), "{said:?}");
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument() {
+        use neo_desktop::control::Invocation;
+        let run = |name: &str, args: Vec<serde_json::Value>| commands().resolve(&Invocation { name: name.into(), args });
+        let e = run("calculator.recall", vec![json!("latest")]).unwrap_err();
+        assert!(e.contains("whole number") && e.contains("(n)"), "{e}");
+        let e = run("calculator.scientific", vec![json!("maybe")]).unwrap_err();
+        assert!(e.contains("true or false"), "{e}");
+        assert!(run("calculator.input", vec![]).unwrap_err().contains("needs text"));
+        // Good arguments, as the command line gives them, still run.
+        assert!(matches!(run("calculator.recall", vec![json!("2")]), Ok(Msg::Recall(1))));
+        assert!(matches!(run("calculator.scientific", vec![json!("on")]), Ok(Msg::Scientific(true))));
+    }
+
+    #[test]
+    fn every_command_says_what_it_does_and_takes_typed_arguments() {
+        for c in commands().commands() {
+            assert!(c.effect.is_some(), "{} has no effect", c.name);
+            assert!(c.params.is_some(), "{} is untyped", c.name);
+        }
+    }
+
+    /// Runs `name` as `neo run` does and waits for its answer.
+    fn ask(h: &mut neo::testing::ReactiveHarness<NeoCal>, name: &str, args: Vec<serde_json::Value>) -> Result<serde_json::Value, String> {
+        use neo_desktop::control::Invocation;
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation { name: name.into(), args }))?;
+        h.app_mut().send(m);
+        answer.expect("a query").wait()
+    }
+
+    #[test]
+    fn evaluate_answers_with_the_value_and_leaves_the_input_alone() {
+        let mut h = harness(NeoCal::new());
+        h.app_mut().send(Msg::Input("6×7".into()));
+        h.app_mut().send(Msg::Equals);
+        h.app_mut().send(Msg::Input("1+".into()));
+        // `ans` is the last result, as it is when typed.
+        assert_eq!(ask(&mut h, "calculator.evaluate", vec![json!("ans + 2^3")]), Ok(json!(50.0)));
+        assert!(ask(&mut h, "calculator.evaluate", vec![json!("2 +")]).is_err());
+        assert!(ask(&mut h, "calculator.evaluate", vec![json!("1/0")]).unwrap_err().contains("infinite"));
+        let c = h.app().handle().calc.sample();
+        assert_eq!((c.input.as_str(), c.history.len()), ("1+", 1));
+    }
+
+    #[test]
+    fn current_answers_with_the_input_its_value_and_the_history() {
+        let mut h = harness(NeoCal::new());
+        h.app_mut().send(Msg::Input("2+3".into()));
+        h.app_mut().send(Msg::Equals);
+        h.app_mut().send(Msg::Input("5×4".into()));
+        let got = ask(&mut h, "calculator.current", vec![]).unwrap();
+        assert_eq!(got, json!({ "input": "5×4", "value": 20.0, "history": [{ "expression": "2+3", "value": 5.0 }] }));
+        // Half typed, there is no value yet.
+        h.app_mut().send(Msg::Input("5×".into()));
+        assert_eq!(ask(&mut h, "calculator.current", vec![]).unwrap().get("value"), None);
     }
 
     /// Tells the app its window is `size`, as the window does, and draws it so.
